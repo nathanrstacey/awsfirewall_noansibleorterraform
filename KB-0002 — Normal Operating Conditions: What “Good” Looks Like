@@ -1,0 +1,49 @@
+# KB-0002 — Normal Operating Conditions: What “Good” Looks Like
+
+## Routing Table (Primary Active Firewall)
+0.0.0.0/0 → igw-XXXXXX
+172.31.100.0/24 → FW1_ENI
+172.31.102.0/24 → FW1_ENI
+
+yaml
+Copy code
+
+---
+
+## Firewall (FW1) — UFW State
+- Status: **active**
+- Incoming allowed from Client + FTP subnets
+- Outgoing: allowed
+- Routed: allowed
+
+---
+
+## NAT Verification
+Check NAT behavior:
+sudo iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+Expected: packet counters incrementing.
+
+---
+
+## Expected Client Behavior
+nc -vz ftp_server_ip 21 → success
+ftp login → success
+file transfer → stable throughput
+
+yaml
+Copy code
+
+---
+
+## Expected Elastic Dashboard Signals
+- Consistent FTP traffic volume  
+- No route changes in auditd logs  
+- MASQUERADE counter increasing only on FW1  
+- Packet drops minimal  
+
+---
+
+---

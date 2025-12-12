@@ -1,0 +1,96 @@
+# KB-0006 — Troubleshooting UFW + NAT Failures on Ubuntu Firewalls
+
+## Summary
+Improper UFW configuration is a common cause of NAT or routing failures. UFW rewrites iptables rules on reload, which can remove MASQUERADE rules unless persistently configured.
+
+---
+
+## Most Common NAT/UFW Failure Modes
+
+| Issue | Cause |
+|--------|-------|
+| MASQUERADE rule disappears | UFW overwrote before.rules |
+| Forwarding blocked | DEFAULT_FORWARD_POLICY still = DROP |
+| Outbound internet blocked | Missing MASQUERADE or misordered rules |
+| Client ↔ FTP blocked | Missing inter-subnet ALLOW statements |
+
+---
+
+## Checklist
+
+### 1. Ensure IP Forwarding Enabled
+sysctl net.ipv4.ip_forward
+
+yaml
+Copy code
+
+Should return **1**.
+
+---
+
+### 2. Validate `/etc/ufw/before.rules`
+Example required entry:
+*nat
+:POSTROUTING ACCEPT [0:0]
+-A POSTROUTING -s 172.31.0.0/16 -o ens5 -j MASQUERADE
+COMMIT
+
+yaml
+Copy code
+
+---
+
+### 3. Validate UFW Forwarding ACLs
+sudo sed -i 's/DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+
+yaml
+Copy code
+
+---
+
+### 4. Validate UFW Allowed Sources
+sudo ufw allow from 172.31.100.0/24
+sudo ufw allow from 172.31.102.0/24
+
+yaml
+Copy code
+
+---
+
+### 5. Validate NAT Translation Counters
+sudo iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+
+If counters do not increment:
+- MASQUERADE is misconfigured  
+- AWS route table not pointing at this firewall  
+
+---
+
+### 6. Restart UFW Cleanly
+sudo ufw disable
+sudo ufw enable
+
+yaml
+Copy code
+
+If internet immediately breaks → NAT rules not preserved.
+
+---
+
+### 7. Known Pitfall: UFW Reload Removes NAT
+Symptoms:
+- Can ping internally but not externally  
+- iptables shows no MASQUERADE  
+- curl fails with timeout  
+
+Cause:
+- UFW rewrote iptables during reload  
+
+Fix:
+- Reinsert MASQUERADE into before.rules  
+- Re-enable UFW  
+
+---

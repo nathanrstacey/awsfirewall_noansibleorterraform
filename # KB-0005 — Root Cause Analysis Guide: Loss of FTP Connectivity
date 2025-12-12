@@ -1,0 +1,68 @@
+# KB-0005 — Root Cause Analysis Guide: Loss of FTP Connectivity
+
+## Step 1 — Determine If Failover Occurred
+Search Elastic:
+event.action:"routing_table_modified"
+
+yaml
+Copy code
+
+If true → proceed to FW2 validation.
+
+---
+
+## Step 2 — Validate NAT on Active Firewall
+iptables -t nat -L POSTROUTING -v
+
+yaml
+Copy code
+
+If MASQUERADE packets = 0 → NAT not applied → clients cannot receive replies.
+
+---
+
+## Step 3 — Validate UFW Forwarding on Active Firewall
+sudo ufw status verbose
+
+yaml
+Copy code
+
+Check:
+- Default routed policy = allow  
+- MASQUERADE entry exists in `/etc/ufw/before.rules`  
+
+---
+
+## Step 4 — Validate Client-Side Symptoms
+Check FTP logs:
+- Are connections stalling at handshake?
+- Are control or data channels dropped?
+
+Check traceroute:
+traceroute ftp_server
+
+yaml
+Copy code
+If unexpected path → routing issue.
+
+---
+
+## Step 5 — Validate FTP Service Health
+sudo systemctl status vsftpd
+
+yaml
+Copy code
+
+Check:
+- is service running?  
+- are users locked out?  
+- is disk full?  
+
+---
+
+## Step 6 — Document Impact and Proceed to Restoration
+If FW2 is functioning properly → restore FW1 when ready.
+
+---
+
+---

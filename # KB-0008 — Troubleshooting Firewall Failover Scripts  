@@ -1,0 +1,323 @@
+# KB-0008 — Troubleshooting Firewall Failover Scripts  
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Summary
+
+Firewall failover scripts automate modifications to AWS route tables so that traffic is redirected between FW1 and FW2.  
+Because this is an externalized HA model (no CARP/VVRP), the scripts are the *sole authority* on routing control.
+
+This KB explains how failover scripts *should* behave, how to verify that they worked, and how to diagnose failures.
+
+---
+
+# 1. Purpose of the Failover Scripts
+
+### **failover.sh**  
+Moves inter-subnet traffic from FW1 → FW2 by updating AWS route tables.
+
+### **revert.sh**  
+Restores routing to FW1.
+
+### Failover actions include:
+- Updating the next hop ENI in route tables  
+- Verifying NAT is functioning on active FW  
+- Printing routing confirmation  
+- Providing logging indicators for SOC teams  
+
+---
+
+# 2. Expected Behavior When Scripts Run
+
+### After running `failover.sh`, the system should show:
+- AWS route tables now point to **FW2_ENI**  
+- NAT counters on FW2 increasing  
+- Client traffic flows through FW2  
+- FW1 NAT counters stop increasing  
+
+### After running `revert.sh`:
+- Routes point back to **FW1_ENI**  
+- FW1 NAT counters increase again  
+- FW2 NAT counters stabilize  
+- Client traffic resumes via FW1  
+
+---
+
+# 3. Common Failure Modes in Failover Scripts
+
+| Failure Mode | Symptom | Root Cause |
+|--------------|---------|------------|
+| Only one subnet updated | Partial failover, inconsistent traffic | Script not looping subnets |
+| Wrong ENI used | No connectivity, blackhole routing | ENI ID mismatch or drift |
+| NAT fails on new firewall | Clients timeout | UFW/NAT not configured |
+| Firewall blocked forwarding | One-way connectivity | DEFAULT_FORWARD_POLICY not ACCEPT |
+| AWS API denied | No effect | IAM permissions missing |
+| Script runs but no change | Tables remain unchanged | Wrong RT IDs or stale variables |
+| Script partially executes | One RT changed, one unchanged | Missing error handling or exit conditions |
+
+---
+
+# 4. Troubleshooting Steps (Rapid Triage)
+
+## Step 1 — Confirm Script Variables  
+Incorrect IDs are the #1 cause of failover issues.
+
+Check:
+echo $FW1_ENI_ID
+echo $FW2_ENI_ID
+echo $CLIENT_SUBNET
+echo $FTP_SUBNET
+echo $RT_ID
+
+yaml
+Copy code
+
+All values must match **current** AWS infrastructure.
+
+---
+
+## Step 2 — Confirm AWS Route Tables Were Updated
+
+### Example:
+aws ec2 describe-route-tables
+--route-table-id rtb-XXXXX
+--query "RouteTables[].Routes"
+
+yaml
+Copy code
+
+Look specifically at:
+- `172.31.100.0/24 → eni-XXXXXX`  
+- `172.31.102.0/24 → eni-XXXXXX`  
+
+If either subnet still points to FW1 or FW2 incorrectly, the failover was incomplete.
+
+---
+
+## Step 3 — Confirm NAT on Active Firewall
+
+On FW2 after failover:
+sudo iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+
+Expected:
+- Packet counters **increase every second**
+- Target = `MASQUERADE`
+
+If counters stay at **0** → NAT isn't working → fix firewall.
+
+---
+
+## Step 4 — Confirm UFW Forwarding Policy
+
+On the new active firewall:
+sudo ufw status verbose
+
+yaml
+Copy code
+
+Ensure it shows:
+Default: deny (incoming), allow (outgoing), allow (routed)
+
+yaml
+Copy code
+
+If routed = deny, traffic cannot pass.
+
+---
+
+## Step 5 — Confirm the Script Did Not Exit Early
+
+Check shell output for:
+- AWS throttling  
+- IAM permission errors  
+- Missing required flags  
+
+Example AWS error:
+An error occurred (Resource.AlreadyAssociated)
+
+yaml
+Copy code
+
+This means the script attempted to associate a subnet that already has a non-main association.
+
+---
+
+# 5. Deep Dive: Failure Scenarios and Solutions
+
+---
+
+## Scenario A — Failover Script Runs, but Firewall Has No Internet
+
+### Symptoms:
+- `ping 8.8.8.8` fails on FW2  
+- NAT counters stay at 0  
+- UFW enabled
+
+### Root Causes:
+- UFW overwrote `before.rules`  
+- NAT rules not restored  
+- MASQUERADE missing  
+
+### Fix:
+sudo ufw disable
+sudo iptables -t nat -F
+sudo iptables -F
+sudo iptables -P FORWARD ACCEPT
+
+yaml
+Copy code
+
+Then re-apply NAT via:
+/etc/ufw/before.rules
+
+yaml
+Copy code
+
+---
+
+## Scenario B — Client Loses FTP Connectivity Immediately After Failover
+
+### Symptoms:
+- FTP timeout  
+- Packetbeat shows SYN → no SYN/ACK  
+- Route table correct, but no flow  
+
+### Root Causes:
+- FW2 forwarding blocked  
+- FW2 NAT incomplete  
+- Incorrect subnet routing applied  
+
+### Fix:
+- Confirm UFW routed = allow  
+- Confirm NAT counters  
+- Confirm correct ENI is used  
+
+---
+
+## Scenario C — Failover Script Succeeds, but Elasticsearch Shows No New Traffic
+
+### Symptoms:
+- No logs for FW2 NAT  
+- No new packet flows  
+- No health metrics change  
+
+### Root Causes:
+- Elastic Agent not installed  
+- Incorrect enrollment token  
+- Agent failed after NAT loss  
+- Wrong firewall is actually active  
+
+### Fix:
+- Verify agent enrollment  
+- Test outbound HTTPS to Elastic  
+
+---
+
+# 6. How to Validate Failover Was Successful
+
+## Step 1 — Validate Route Tables
+aws ec2 describe-route-tables --route-table-id <RT>
+
+shell
+Copy code
+
+## Step 2 — Validate NAT Translations
+sudo iptables -t nat -L POSTROUTING -v
+
+yaml
+Copy code
+
+## Step 3 — Validate Client Traffic Path
+From **client**:
+traceroute 172.31.102.109
+
+csharp
+Copy code
+
+Hop 1 should be FW2’s private IP.
+
+## Step 4 — Validate FTP Flow
+ftp ftp_server_ip
+
+yaml
+Copy code
+
+If successful → failover confirmed.
+
+---
+
+# 7. Logging and Telemetry Signals of Successful Failover
+
+| System | Expected Indicator |
+|--------|--------------------|
+| Elastic Defend | `process.name:ip` with `route replace` |
+| Auditd | `routing_table_modified` |
+| Packetbeat | FTP flows routed via FW2 |
+| Firewall | NAT counters increase |
+| Client | traceroute hop changes |
+| CloudTrail | `ReplaceRoute`, `CreateRoute` events |
+
+---
+
+# 8. Recommendations for Script Hardening
+
+### Add Pre-Checks
+- Validate ENI IDs exist  
+- Validate AWS permissions  
+- Validate NAT on both FWs  
+
+### Add Post-Checks
+- Validate route table associations  
+- Validate traceroute path  
+- Validate NAT packet counters  
+
+### Add Logging
+Write:
+- ENI used  
+- Routes changed  
+- AWS responses  
+- Firewall NAT counters  
+- UFW state  
+
+### Add Rollback Guardrails
+If script fails mid-run:
+- automatically revert to FW1  
+- log to Elastic via webhook  
+
+---
+
+# 9. Example Failover Verification Checklist (SOC-Friendly)
+
+[ ] Route tables updated
+[ ] Correct ENIs used
+[ ] NAT counters increasing on active FW
+[ ] UFW routed policy = allow
+[ ] Client traceroute goes through correct FW
+[ ] FTP transfer successful
+[ ] Elastic logs confirm new routing path
+
+yaml
+Copy code
+
+---
+
+# 10. Summary
+
+Failover scripts are critical control-plane components in this architecture.  
+Failures often occur due to:
+
+- NAT misconfiguration  
+- UFW removing forwarding/NAT  
+- AWS route table drift  
+- Incorrect ENI mappings  
+- Elastic Agent outage on FW2  
+
+A systematic verification approach ensures predictable behavior and rapid diagnosis.
+
+---
+

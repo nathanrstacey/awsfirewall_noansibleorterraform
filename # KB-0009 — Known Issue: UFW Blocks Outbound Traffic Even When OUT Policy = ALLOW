@@ -1,0 +1,286 @@
+# KB-0009 — Known Issue: UFW Blocks Outbound Traffic Even When OUT Policy = ALLOW
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Summary
+
+On Ubuntu-based firewall nodes (FW1/FW2), enabling **UFW** can unexpectedly block outbound and forwarded traffic — even when:
+
+- `ufw status` shows **allow (outgoing)**  
+- NAT is configured correctly  
+- `DEFAULT_FORWARD_POLICY="ACCEPT"` is set  
+- MASQUERADE rules are present in `/etc/ufw/before.rules`  
+
+This behavior is **a documented limitation of UFW**:  
+> When UFW is enabled, it rewrites the entire iptables ruleset, which may **wipe or override NAT and forwarding rules** unless they are placed in very specific locations and formats.
+
+This KB explains the issue, symptoms, root causes, and approved fixes for this environment.
+
+---
+
+# 1. Affected Systems
+
+- Any Linux firewall EC2 instance using:
+  - Ubuntu 22.04 or 24.04  
+  - UFW  
+  - Custom NAT (MASQUERADE) for VPC egress  
+  - Packet forwarding between AWS subnets  
+- Both FW1 and FW2 are vulnerable to this issue, but FW2 is more commonly affected due to rebuild/reconfiguration.
+
+---
+
+# 2. Symptoms
+
+| Symptom | Description |
+|---------|-------------|
+| **Ping to 8.8.8.8 fails when UFW enabled** | Classic indicator of UFW overriding NAT/forwarding |
+| **curl fails but NAT counters increase** | UFW blocking or DNAT conflict |
+| **FTP server unreachable through firewall** | Forwarding chain blocked |
+| **Client cannot reach internet through FW2** | NAT overwritten after `ufw enable` |
+| **Elastic Agent cannot enroll** | Outbound HTTPS blocked |
+
+Most commonly observed sequence:
+
+1. Traffic works with UFW disabled  
+2. `ufw enable` is executed  
+3. **Outbound traffic immediately breaks**  
+4. Disabling UFW restores connectivity  
+5. Re-enabling breaks it again  
+
+---
+
+# 3. Root Cause
+
+UFW rewrites iptables rules whenever enabled, modified, or reloaded.
+
+### **Critical Technical Explanation**
+
+When UFW loads, it:
+
+1. Flashes FILTER, NAT, and MANGLE tables  
+2. Rebuilds chains in a strict order  
+3. Drops or overwrites custom NAT chains unless they are:  
+   - In the correct file  
+   - In the correct order  
+   - In the correct syntax  
+
+The MASQUERADE rule must appear **before** UFW postrouting chains or it is overwritten.
+
+Additionally, UFW by default blocks IP forwarding unless:
+
+- Both `before.rules` and  
+- `/etc/default/ufw`  
+
+are configured perfectly.
+
+This is extremely error-prone.
+
+---
+
+# 4. Official Resolution (Approved by Architecture Team)
+
+## ✔️ **Fix Option A — Disable UFW Permanently (Recommended for Lab Firewalls)**
+
+Firewalls serve routing/NAT duties more than filtering in this lab.  
+AWS Security Groups, Network ACLs, and Route Tables already enforce the security boundary.
+
+**Recommended command:**
+
+sudo ufw disable
+sudo systemctl disable ufw
+
+yaml
+Copy code
+
+**Pros**
+- Zero UFW interference  
+- NAT always works  
+- Failover scripts become more predictable  
+- Elastic Agent always has outbound access  
+
+**Cons**
+- Removes host-based filtering (acceptable due to SGs)  
+
+---
+
+## ✔️ **Fix Option B — Leave UFW Enabled but Use Supported NAT Structure (Advanced)**
+
+Only use this if UFW must remain on for compliance.
+
+Required steps (must be exact):
+
+### 1. Edit `/etc/default/ufw`
+DEFAULT_FORWARD_POLICY="ACCEPT"
+
+shell
+Copy code
+
+### 2. Correct `/etc/ufw/before.rules` placement
+
+*nat
+:POSTROUTING ACCEPT [0:0]
+
+Place MASQUERADE ABOVE ufw-before-forward
+-A POSTROUTING -s 172.31.0.0/16 -o ens5 -j MASQUERADE
+
+COMMIT
+
+shell
+Copy code
+
+### 3. Add forwarding allowance:
+
+*filter
+:ufw-before-forward - [0:0]
+-A ufw-before-forward -i ens5 -j ACCEPT
+-A ufw-before-forward -o ens5 -j ACCEPT
+COMMIT
+
+shell
+Copy code
+
+### 4. Reload UFW properly
+
+sudo ufw disable
+sudo ufw enable
+
+yaml
+Copy code
+
+### If UFW still breaks NAT → revert to Option A.
+
+---
+
+# 5. Diagnostic Tests
+
+Run these tests *in order*.
+
+---
+
+## Test 1 — NAT Counter Check
+
+sudo iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+
+Expected if functioning:
+
+- MASQUERADE present  
+- Packets incrementing  
+
+If **0 packets shown** → UFW blocking NAT.
+
+---
+
+## Test 2 — Forwarding Chain Check
+
+sudo iptables -L FORWARD -n -v
+
+yaml
+Copy code
+
+Expect ACCEPT rules.
+
+If **DROP** appears anywhere → UFW is filtering forwarding.
+
+---
+
+## Test 3 — End-to-End Connectivity
+
+ping 8.8.8.8
+curl -I https://elastic.co
+traceroute 8.8.8.8
+
+yaml
+Copy code
+
+If these fail ONLY when UFW is enabled → UFW issue confirmed.
+
+---
+
+# 6. How This Issue Impacts Failover
+
+If UFW overwrites NAT:
+
+- FW2 cannot act as failover target  
+- Client → FW2 traffic is blackholed  
+- FTP server becomes unreachable  
+- Failover script appears to succeed but traffic does not move  
+- Elastic Agent stops sending telemetry (outbound HTTPS blocked)
+
+This breaks:
+
+- Firewall HA  
+- Security rule fidelity  
+- Alert coverage  
+- Data ingestion for packet capture and metrics  
+
+Thus, FW2 must either:
+
+- Have UFW disabled permanently  
+**or**  
+- Have NAT rules configured exactly per Option B.
+
+---
+
+# 7. SOC Guidance: How to Recognize This Issue in Elastic
+
+Look for:
+
+### Indicators in packetbeat:
+network.forwarded_ip.count == 0
+network.direction: outbound AND event.outcome: failure
+
+graphql
+Copy code
+
+### Indicators in Elastic Defend:
+process.name: ufw
+process.args: enable
+
+yaml
+Copy code
+
+### Indicators in Metrics:
+- Sudden drop in outbound throughput on firewall  
+- NAT counters stop growing  
+
+### Security Rule Triggered:
+**“Potential Unauthorized Routing Table Change or Firewall Failover Event”**
+
+---
+
+# 8. Recommendations for Prevention
+
+| Recommendation | Benefit |
+|----------------|---------|
+| Disable UFW on all firewall EC2 instances | Removes interference, predictable NAT |
+| Use AWS SGs as the security perimeter | Federally approved model |
+| Use failover-only scripts, not UFW rules | Less complexity |
+| Add NAT validation checks to failover scripts | Detect problems early |
+| Enroll firewalls in Elastic for NAT monitoring | Early anomaly detection |
+
+---
+
+# 9. Summary
+
+UFW introduces unpredictable NAT and forwarding behavior that conflicts with the firewall role in this architecture.
+
+This issue is not unique to this lab — it is a long-standing behavior in Ubuntu and UFW.
+
+**For this lab, the approved long-term fix is:  
+Disable UFW on FW1 and FW2 and rely on AWS SGs + route tables.**
+
+This ensures:
+
+- Predictable failover  
+- Stable NAT  
+- Elastic Agent communication  
+- Minimal drift between firewall states  
+- Clean, analyzable telemetry  
+
+---
+

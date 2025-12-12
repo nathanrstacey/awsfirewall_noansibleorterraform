@@ -1,0 +1,245 @@
+# KB-0014 — FTP Service Availability Detection Rule (Advanced ECS Version)
+### Version 1.0  
+### Author: Cyber Defense Engineering Group (Simulated)
+
+---
+
+## Purpose
+
+This Knowledge Base entry defines a **generic, production-quality Elastic Security rule** that detects when a **client system loses access to an FTP server**.  
+
+The rule is intentionally designed to be **infrastructure-agnostic**, reusable across organizations, and aligned with **Elastic Common Schema (ECS)** standards.
+
+This detection is part of the broader Firewall Failover & Network Reliability suite implemented in this environment.
+
+---
+
+# 1. Detection Logic Overview
+
+FTP access failures typically fall into one of the following categories:
+
+1. **Repeated connection timeouts (TCP SYN sent, no SYN-ACK)**
+2. **Repeated connection resets (RST responses)**
+3. **Authentication failures (5xx FTP status responses)**
+4. **Sudden drop in successful file transfers**
+5. **Packetbeat or Elastic Defend logs showing unreachable service**
+
+Rather than depending only on the FTP server, the detection rule uses **client-side evidence**, which is always more reliable in distributed environments.
+
+---
+
+# 2. Elastic Indices Monitored
+
+Recommended index pattern:
+
+logs-, metrics-, packetbeat-*
+
+yaml
+Copy code
+
+---
+
+# 3. Final ECS-Compliant Query (Single Line)
+
+This is the **exact query** to paste into Elastic’s “Custom Query” field:
+
+(network.protocol:"ftp" AND (event.type:"connection_error" OR event.action:"network_flow_denied" OR event.outcome:"failure" OR network.transport:"tcp" AND (network.tcp.syn_retransmits>=3 OR network.tcp.rst:true)) OR (process.name:"ftp" AND process.exit_code>0) OR (event.dataset:"packetbeat" AND ftp.status_code>=500))
+
+yaml
+Copy code
+
+This single-line version contains:
+
+- Connection timeouts  
+- Denied flows  
+- Packetbeat FTP errors  
+- High retransmission counts  
+- FTP client process failures  
+
+It is intentionally broad to detect real-world outages.
+
+---
+
+# 4. Rule Metadata for Elastic Security
+
+### **Name**
+**FTP Service Access Failure Detected**
+
+### **Description**
+This rule detects conditions indicating that a client system is unable to connect to an FTP service. Failures may include repeated TCP timeouts, connection resets, FTP 5xx error responses, denied network flows, or abnormal retransmission behavior. This rule is generic and applicable to any environment with FTP activity.
+
+### **Index Patterns**
+logs-*
+packetbeat-*
+metrics-*
+
+markdown
+Copy code
+
+### **Related Integrations**
+- Elastic Defend  
+- Packetbeat  
+- Linux System  
+- Network Flow  
+- Metrics  
+
+### **Required Fields**
+- `network.protocol`  
+- `event.type`  
+- `event.outcome`  
+- `network.transport`  
+- `network.tcp.*`  
+- `ftp.status_code` (Packetbeat)  
+- `process.exit_code` (Elastic Defend/Auditd)  
+
+### **Suppress Alerts By**
+source.ip, destination.ip
+
+yaml
+Copy code
+
+This prevents alert storms when multiple processes fail at once between the same client & server.
+
+### **Timeline Template**
+**“FTP Connectivity Investigation Timeline”**  
+(Optional if you create one later)
+
+---
+
+# 5. Investigation Guide
+
+Paste this into the Elastic rule’s "Investigation Guide" field.
+
+---
+
+## 🕵️ Investigation Guide — FTP Service Failure
+
+When this alert triggers, it indicates that a client machine attempted to connect to an FTP server but encountered repeated failures. These may be caused by routing issues, firewall blocks, authentication failures, or remote server outages.
+
+### **1. Validate Basic Connectivity**
+Run from the client (Elastic Agent → Lens → Terminal):
+- DNS resolution  
+- Ping (if allowed)  
+- TCP port check:
+
+```bash
+nc -vz <ftp_server_ip> 21
+2. Check Firewall & Routing
+Verify that the client’s next hop is correct:
+
+nginx
+Copy code
+ip route
+Determine whether a firewall failover occurred:
+
+Look at rule: Firewall Routing Change Detected
+
+Examine packetbeat network maps
+
+3. Review Packetbeat Flow Data
+Under “Network → Flows”:
+
+Look for network.flow.final:false
+
+Look for resets (network.tcp.rst:true)
+
+Look for retransmissions > 3
+
+4. Validate FTP Server Health
+Check:
+
+System load
+
+FTP daemon status
+
+Disk space (FTP write failures occur when disk is full)
+
+5. Look at Authentication Problems
+If user-related:
+
+Review 530 login incorrect
+
+Check packetbeat ftp.status_code
+
+6. Examine Network Policies
+Security group changes
+
+Local firewall (UFw, iptables) rules
+
+AWS NACL updates
+
+7. Escalation Criteria
+Escalate if:
+
+Multiple clients affected
+
+Both TCP and FTP layers fail
+
+Firewall logs show suppressed NAT or blocked forwarding
+
+Routing table changed unexpectedly
+
+6. Setup Guide
+Paste this into the rule’s “Setup Guide” area.
+
+⚙️ Setup Guide — FTP Service Access Failure Detection
+This rule requires that the following integrations be installed on client systems accessing FTP services:
+
+Required Elastic Integrations
+Elastic Defend (for process failures & network flow events)
+
+Packetbeat with FTP protocol enabled
+
+System logs integration
+
+Network flow metrics
+
+Recommended Configuration
+Enable Packetbeat FTP module:
+
+yaml
+Copy code
+packetbeat.protocols:
+  - type: ftp
+    enabled: true
+    ports: [21]
+Ensure Elastic Defend is in network visibility mode.
+
+Make sure the client system’s Elastic Agent has:
+
+System module (system logs)
+
+Auditd module
+
+Network flow support
+
+Optional Enhancements
+Add a Dashboard: “FTP Availability Dashboard”
+
+Add an uptime monitor (Heartbeat) for the FTP server
+
+Attach rule to a Case Template “Network Service Outage”
+
+7. MITRE ATT&CK Classification (Optional)
+While FTP service outages are typically operational issues, certain ATT&CK techniques loosely apply:
+
+Technique	Why It Applies
+T1046 — Network Service Scanning	Failures may follow adversary scanning or probing.
+T1565 — Data Staged	FTP is commonly used for staging data. Outages may interrupt adversary workflows.
+T1498 — Network Denial of Service	Repeated resets or dropped traffic may indicate attack-induced outage.
+
+These are optional but acceptable for a SOC environment.
+
+8. Reference URLs
+Generic FTP troubleshooting resources (safe for federal environments):
+
+https://www.rfc-editor.org/rfc/rfc959
+
+https://www.elastic.co/guide/en/beats/packetbeat/current/packetbeat-ftp.html
+
+https://www.elastic.co/guide/en/security/current/rules-ui-create.html
+
+https://wiki.filezilla-project.org/Network_Configuration
+
+9. Summary
+This rule provides a reliable, ECS-aligned, cross-platform method for detecting FTP access problems using client-side telemetry. It is suitable for both lab and enterprise SOC environments and integrates cleanly with the broader high-availability firewall failover detection ecosystem.

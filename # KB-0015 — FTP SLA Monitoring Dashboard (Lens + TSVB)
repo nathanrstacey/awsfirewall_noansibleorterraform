@@ -1,0 +1,350 @@
+# KB-0015 — FTP SLA Monitoring Dashboard (Lens + TSVB)
+### Version 1.0  
+### Author: Network Operations Engineering (Simulated)
+
+---
+
+## Purpose
+
+This Knowledge Base entry defines a complete **Elastic Observability dashboard** — combining **Elastic Lens** and **TSVB (Time Series Visual Builder)** — designed to monitor **FTP service availability, latency, throughput, and error rates**.
+
+The dashboard supports both **daily operations** and **incident response** by visualizing service health, client behavior, and the effects of firewall failover events.
+
+This dashboard is designed to be generic and reusable in any environment where FTP reliability must be measured.
+
+---
+
+# 1. Overview
+
+The FTP SLA dashboard focuses on four operational dimensions:
+
+1. **Availability**  
+2. **Performance (Latency + Throughput)**  
+3. **Error rates & failures**  
+4. **Infrastructure dependencies (Firewalls, Routes, NAT activity)**  
+
+It pulls from:
+- **Packetbeat FTP module**
+- **Elastic Defend network events**
+- **Flow metrics**
+- **IPTables NAT metrics from firewalls**
+- **System metrics (CPU, disk, bandwidth)**
+- **Custom logs (FTP client activity logs)**
+
+---
+
+# 2. Dashboard Layout Summary
+
+The dashboard is composed of the following sections:
+
+---
+
+## **A. SLA Summary Tiles (Lens)**
+
+| Tile | Description |
+|------|-------------|
+| **FTP Availability (%)** | Ratio of successful FTP sessions vs total attempts |
+| **Average FTP Response Time** | Derived from Packetbeat latency |
+| **FTP Error Rate (%)** | 4xx/5xx codes |
+| **Active FTP Clients** | Unique `source.ip` count |
+| **Throughput Today (MB)** | Uploaded/downloaded volume |
+
+Each tile uses a Lens **Metric** or **Gauge** visualization.
+
+---
+
+## **B. Connection Health (TSVB)**
+
+A 24-hour time series showing:
+- Successful FTP sessions (`event.outcome:"success"`)
+- Failed sessions (`event.outcome:"failure"`)
+- Timeout/connectivity failures (no response from FTP server)
+- TCP-level problems (RST, SYN retry spikes)
+
+---
+
+## **C. Latency & Retransmissions (Lens + TSVB)**
+
+- **Packetbeat latency chart**  
+- **TCP retransmission heatmap**  
+- **Firewall NAT packet count rate**
+
+These reveal congestion, firewall problems, or degraded networking.
+
+---
+
+## **D. Firewall Indicator Panels (Lens)**
+
+| Metric | Source |
+|--------|--------|
+| NAT POSTROUTING Packet Count | Firewalls (IPTables logs) |
+| Forwarded Packets Rate | Elastic Defend Network visibility |
+| Change in Default Route Target | AWS + Audit logs (routing changes) |
+
+These provide immediate correlation with firewall failover events.
+
+---
+
+## **E. FTP Client Activity Timeline (Lens)**
+
+Show individual file transfers:
+- File name  
+- Transfer size  
+- Source IP  
+- Direction (upload/download)
+
+Useful during troubleshooting.
+
+---
+
+## **F. Alert Overlay Layer**
+
+The dashboard supports overlays from:
+- **FTP Service Failure Rule (KB-0014)**
+- **Firewall Failover Rule (KB-0008)**
+- **Firewall Failback Rule**
+- **Elastic Agent Offline**
+
+SOC teams can visually confirm whether SLA degradation aligns with:
+
+- Firewall failover  
+- Routing changes  
+- Client outages  
+- FTP server resource saturation  
+
+---
+
+# 3. Required Data Sources
+
+Ensure the following integrations are enabled:
+
+### **3.1 Packetbeat — FTP Protocol Enabled**
+Required fields:
+- `ftp.status_code`  
+- `event.duration`  
+- `network.bytes`  
+- `network.protocol: "ftp"`  
+
+### **3.2 Elastic Defend**
+Required for:
+- TCP error detection  
+- Process failures  
+- Network anomalies  
+
+### **3.3 System Metrics**
+Used for:
+- CPU / disk pressure  
+- Network throughput per interface  
+
+### **3.4 IPTables Logs (from Firewalls)**
+Used to show NAT & forwarding activity.
+
+### **3.5 Custom Client FTP Script Logs (Optional)**
+For SLA calculations.
+
+---
+
+# 4. Detailed Widget Definitions
+
+Below is a complete definition of each recommended visualization.
+
+---
+
+## **4.1 FTP Availability Gauge (Lens)**
+
+**Visualization:** Gauge  
+**Formula:**  
+
+sum(event.outcome:"success") / sum(event.outcome:*)
+
+yaml
+Copy code
+
+**Format:** Percentage  
+**Color coding:**  
+- Green ≥ 98%  
+- Yellow 95–98%  
+- Red < 95%  
+
+---
+
+## **4.2 FTP Error Rate Gauge (Lens)**
+
+count(ftp.status_code >= 400)
+/
+count(ftp.status_code > 0)
+
+yaml
+Copy code
+
+Interpretation:
+- > 5% errors = Degraded service  
+- > 15% = Outage  
+
+---
+
+## **4.3 FTP Response Time — Time Series (TSVB)**
+
+**Metric:**
+
+average(event.duration)
+
+yaml
+Copy code
+
+Convert `event.duration` from nanoseconds → milliseconds:
+TSVB has built-in unit conversion.
+
+---
+
+## **4.4 TCP Retransmission Heatmap (Lens)**
+
+**X-axis:** timestamp  
+**Y-axis:** source.ip  
+**Cell value:** `network.tcp.syn_retransmits`  
+
+Spike patterns indicate:
+- Firewall failover  
+- Congested link  
+- Packet drops  
+
+---
+
+## **4.5 NAT Packet Count — Firewall Indicator**
+
+Pull from firewall Elastic Agent:
+
+iptables.chain:"POSTROUTING" AND iptables.target:"MASQUERADE"
+
+yaml
+Copy code
+
+Visualization: **Metric or Line Chart**
+
+Correlation:
+- Increasing = normal  
+- Sudden drop = FW failure  
+- Zero = UFW/iptables misconfiguration  
+
+---
+
+## **4.6 Route Change Timeline**
+
+Query:
+
+event.action:"routing_table_modified" OR process.args:"replace" AND process.args:"0.0.0.0/0"
+
+markdown
+Copy code
+
+Visualization: **Event Flow Chart**
+
+This directly highlights failover/failback.
+
+---
+
+## **4.7 FTP Transfer Log Table**
+
+Columns:
+- `source.ip`
+- `destination.ip`
+- `file.name`
+- `file.size`
+- `event.outcome`
+- `event.duration`
+- `event.timestamp`
+
+Useful for confirming what file was last successfully pulled from the FTP server.
+
+---
+
+# 5. Dashboard Assembly Steps
+
+1. Open **Analytics → Dashboards → Create Dashboard**
+2. Add each panel described above:
+   - Start with SLA metrics  
+   - Add latency timelines  
+   - Add firewall NAT activity  
+   - Add FTP activity logs  
+3. Arrange sections visually as:
+
++------------------------+
+| SLA Summary Tiles |
++------------------------+
+
++------------------------+
+| Connection Health |
++------------------------+
+
++------------------------+
+| Latency / Retransmit |
++------------------------+
+
++------------------------+
+| Firewall Indicators |
++------------------------+
+
++------------------------+
+| FTP Transfer Timeline |
++------------------------+
+
+yaml
+Copy code
+
+4. Save dashboard as:
+
+**“FTP Service SLA / Availability Dashboard”**
+
+---
+
+# 6. How Analysts Use This Dashboard
+
+### **During an outage:**
+- Check error rate spikes  
+- Look at latency and retransmissions  
+- See if NAT counters drop → firewall misbehavior  
+- Check route change overlay → confirm failover  
+
+### **During incident response:**
+- Validate client behavior  
+- Verify the exact time connectivity broke  
+- Determine whether FTP server was reachable or responsive  
+
+### **During after-action reviews:**
+- Examine SLA over rolling 7-day and 30-day periods  
+- Identify trends or recurring degradation  
+
+---
+
+# 7. SLA Threshold Recommendations
+
+| SLA Metric | Threshold | Reason |
+|------------|-----------|--------|
+| Availability | ≥ 98% | Standard federal SLA |
+| Error Rate | < 5% | Normal system noise |
+| Latency | < 200 ms | FTP should be low-latency |
+| Retransmissions | < 2% of connections | Higher = packet loss or routing issue |
+| NAT Packet Drop | 0% | Firewalls must not drop forwarded traffic |
+
+---
+
+# 8. Related Documents
+
+- **KB-0014 — FTP Service Access Failure Detection Rule**  
+- **KB-0010 — SOC Playbook for FTP Outage Investigation**  
+- **KB-0008 — Firewall Failover Detection Rule**  
+- **KB-0013 — HA Firewall Architecture**  
+- **KB-0011 — Firewall Rebuild Checklist**  
+
+---
+
+# 9. Summary
+
+The **FTP SLA Monitoring Dashboard** provides:
+- Early warning of FTP issues  
+- Visual correlation with firewall failover events  
+- Clear performance insight into FTP service health  
+- Complete troubleshooting visibility for SOC + NOC teams  
+
+This dashboard is suitable for both **large federal organizations** and complex multi-tier architectures.
+

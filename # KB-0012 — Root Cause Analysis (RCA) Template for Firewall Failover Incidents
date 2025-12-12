@@ -1,0 +1,206 @@
+# KB-0012 — Root Cause Analysis (RCA) Template for Firewall Failover Incidents
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Purpose
+
+This Root Cause Analysis (RCA) template standardizes how analysts document firewall failover issues within the agency’s hybrid cloud environment. It ensures consistent, high-quality post-incident review, supports trending analysis, and improves future resilience.
+
+This template is optimized for use with Elastic Case Management, Elastic Observability, and Elastic Security.
+
+---
+
+# 1. Incident Metadata
+
+| Field | Value |
+|-------|--------|
+| **Incident Title** | _e.g., “Unexpected Failover to FW2 during scheduled FTP transfer”_ |
+| **Incident ID** | _Elastic Case ID_ |
+| **Date Opened** | |
+| **Date Closed** | |
+| **Severity Level** | Low / Medium / High / Critical |
+| **Detected By** | Detection Rule Name, Attack Discovery, Analyst, or External System |
+| **Primary Affected Systems** | FW1, FW2, Client Server, FTP Server, VPC Route Table |
+| **Customer/Office Impacted** | e.g., Finance Division, Data Transfer Pipeline Team |
+
+---
+
+# 2. Executive Summary
+
+Provide a concise explanation of the event:
+
+- **What happened?**  
+- **Why was the failover triggered?**  
+- **Was there any outage or data loss?**  
+- **Was the failover expected or unexpected?**  
+- **Were security controls violated or bypassed?**  
+
+_Example:_  
+“A route modification event triggered a transition of traffic from FW1 to FW2 during a routine file transfer. The failover was unplanned and resulted in a 6-minute interruption of FTP client connectivity due to a misconfigured UFW policy on FW2.”
+
+---
+
+# 3. Timeline of Events
+
+| Timestamp | Event Description | Source (Elastic, AWS, Analyst) |
+|-----------|-------------------|--------------------------------|
+| 03:14:22 | Detection rule triggered: “Firewall Failover Detected” | Elastic Security |
+| 03:14:25 | FW1 stopped forwarding traffic | Packetbeat |
+| 03:14:26 | Route replaced by script | Auditd / Elastic Defend |
+| 03:16:10 | FW2 NAT counters remain static | iptables logs |
+| 03:17:00 | FTP server unreachable from client | Packetbeat |
+| 03:19:14 | Analyst disabled UFW on FW2 | Analyst action |
+| 03:19:20 | Traffic resumes | Packetbeat |
+| ... | ... | ... |
+
+---
+
+# 4. Technical Findings
+
+## 4.1 Routing Table Validation
+- Was the AWS route table updated correctly?  
+- Did it point to the correct ENI after the failover?  
+- Were all affected subnets updated?
+
+## 4.2 Firewall Forwarding Functionality
+- Were packets forwarded by FW2 after the failover?  
+- Were there increases in `iptables` drop counts?  
+- Did MASQUERADE apply as expected?
+
+## 4.3 Network Observability Data
+Summarize findings from:
+- Packetbeat/PCAP flows  
+- Elastic Defend process logs  
+- Auditd routing events  
+- Metrics (interface throughput, latency, packet loss)  
+
+## 4.4 Elastic Agent Health on Firewalls
+- Agent connected?  
+- Any check-in failures?  
+- Module-specific issues?  
+
+## 4.5 Connectivity to FTP Server
+- Was the FTP service reachable?  
+- Did client flows reach firewall?  
+- Were control/data channels blocked?
+
+---
+
+# 5. Root Cause Determination
+
+Identify the **actual root cause**, not just contributing factors.
+
+### Examples:
+- Misconfigured UFW rule blocking forwarding  
+- Missing NAT rule after a recent firewall rebuild  
+- Route table partially updated due to AWS propagation delay  
+- Failover script executed on wrong route table  
+- Elastic Agent delay causing misinterpretation of failover timing  
+- Underlying network instability in the 172.31.104.0/24 subnet  
+
+Provide detailed explanation:
+
+Root Cause:
+A UFW policy on FW2 blocked routed traffic during failover. The failover script functioned correctly, but forwarded packets were silently dropped, preventing client → FTP access for ~6 minutes.
+
+yaml
+Copy code
+
+---
+
+# 6. Contributing Factors
+
+List non-root issues that *worsened* the impact:
+
+- No automated health checks for FW2 forwarding capability  
+- UFW was enabled by default after rebuild  
+- Lack of pre-validation of NAT rules  
+- Missing or incomplete failback logic  
+- Insufficient monitoring on packet forwarding metrics  
+- Elastic Agent restarted during high load window  
+
+---
+
+# 7. Impact Analysis
+
+### Business Impact:
+- Delay in scheduled FTP ingestion process  
+- SOC time spent on investigation  
+- Potential SLAs breached  
+- False-positive escalation pathways triggered  
+
+### Technical Impact:
+- Packet loss during transition  
+- Temporary routing asymmetry  
+- Increased load on FW1 before failover  
+
+### Security Impact:
+- No evidence of malicious actor; failover was operational  
+- Routing changes were legitimate administrator activity  
+
+---
+
+# 8. Recommendations
+
+Provide actionable steps to prevent future incidents:
+
+### 8.1 Configuration Enhancements
+- Permanently disable UFW on both firewalls  
+- Automate pre-failover validation checks  
+- Standardize NAT rules across both firewalls  
+- Add IPTables persistence packages  
+
+### 8.2 Monitoring Improvements
+- Add metric alert for NAT POSTROUTING counters not increasing  
+- Add alert for “firewall forwarding dropped packets spike”  
+- Add heartbeat check for FTP service every 60 seconds  
+
+### 8.3 Failover Script Improvements
+- Validate ENI ID before applying route changes  
+- Add AWS propagation wait-and-verify  
+- Log all route modifications to Elastic via API  
+
+### 8.4 Documentation & SOP Updates
+- Update KB-0001 through KB-0011  
+- Add new troubleshooting scenario examples  
+- Train Tier-1 SOC on failover investigation workflows  
+
+---
+
+# 9. Evidence Collected
+
+Include links to Elastic visualizations and logs:
+
+- Timeline URL  
+- Discover saved search with routing events  
+- NAT counter dashboard  
+- Packetbeat forwarded flow analysis  
+- System metrics overview for FW1 & FW2  
+- AWS route table CLI output  
+
+---
+
+# 10. Final Summary
+
+Provide a clean, executive-level summary closing the RCA:
+
+The failover incident was caused by a misconfigured UFW policy on FW2 that blocked forwarded traffic. The routing script worked, but NAT forwarding on FW2 failed until the firewall was disabled. Corrective actions have been implemented, including disabling UFW permanently, adding NAT verification to failover scripts, and enhancing firewall monitoring. No evidence of cyber attack was found.
+
+yaml
+Copy code
+
+---
+
+# 11. Approval
+
+| Reviewer | Role | Signature/Date |
+|-----------|--------|----------------|
+| SOC Manager | | |
+| Network Engineering Lead | | |
+| Information Security Director | | |
+| Case Owner | | |
+
+---
+

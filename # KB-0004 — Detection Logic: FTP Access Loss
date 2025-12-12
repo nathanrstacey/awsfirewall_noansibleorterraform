@@ -1,0 +1,52 @@
+# KB-0004 — Detection Logic: FTP Access Loss
+
+## Summary
+Loss of FTP connectivity is often the first user-facing symptom of routing or firewall failure. This KB describes detection principles used by Elastic.
+
+---
+
+## FTP Failure Modes
+
+| Error Code | Meaning | Likely Root Cause |
+|------------|---------|-------------------|
+| **530** | Authentication failure | Creds invalid |
+| **425** | Can't open data connection | Firewall/NAT mismatch |
+| **421** | Service unavailable | FTP daemon down |
+| **Timeout** | No TCP handshake or no response | Wrong next hop, NAT broken |
+
+---
+
+## Client-Side Detection Logic
+Look for:
+event.category:network AND network.protocol:ftp AND event.outcome:failure
+
+yaml
+Copy code
+
+---
+
+## NAT State Signals
+Check whether traffic is failing on return path:
+iptables.table:nat AND iptables.chain:POSTROUTING AND packets < 5
+
+yaml
+Copy code
+
+---
+
+## Route Change Indicators
+process.name:ip AND process.args:route AND process.args:replace
+
+yaml
+Copy code
+
+---
+
+## Packetbeat / Flow-Based Indicators
+- zero-byte flows  
+- abnormal RST packets  
+- session retries increasing  
+
+---
+
+---

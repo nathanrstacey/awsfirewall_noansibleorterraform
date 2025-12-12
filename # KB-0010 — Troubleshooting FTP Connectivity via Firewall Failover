@@ -1,0 +1,305 @@
+# KB-0010 — Troubleshooting FTP Connectivity via Firewall Failover
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Summary
+
+This knowledge base article explains how to diagnose and resolve FTP connectivity problems in the lab environment where:
+
+- A **client** retrieves a 1 GB file from an **FTP server** every 15 minutes.
+- Traffic is routed through a **primary firewall (FW1)** or **backup firewall (FW2)** based on route-table failover.
+- Failover is controlled by script-driven changes to AWS route tables.
+- Observability comes from Elastic Defend, Packet Capture, Auditd, Metrics, and iptables logs.
+
+This KB provides a complete troubleshooting process, root-cause categories, diagnostic commands, and remediation steps.
+
+---
+
+# 1. Affected Systems
+
+| System | Role | Notes |
+|--------|------|-------|
+| Client EC2 | Retrieves FTP file | Must reach FTP server through correct FW |
+| FTP Server EC2 | Hosts 1 GB file | Reports only local logs; cannot detect upstream drop |
+| FW1 | Primary NAT + routing | Known stable configuration |
+| FW2 | Standby NAT + failover target | Historically affected by UFW/NAT issues |
+| AWS Route Tables | Determine active path | Changes triggered by failover scripts |
+
+---
+
+# 2. Symptoms of FTP Connectivity Failure
+
+Any of the following indicate an issue in the forwarding/NAT chain:
+
+### **Client symptoms**
+- `curl ftp://…` hangs immediately  
+- Slow connection, long retry intervals  
+- `ftp: connect: No route to host`  
+- Transfer begins but times out mid-stream  
+- Traceroute stops at firewall hop  
+- Elastic rule “FTP Service Unreachable from Client” triggers  
+
+### **Firewall symptoms**
+- Packets in **FORWARD** chain drop counters increase  
+- NAT POSTROUTING counter does *not* increment  
+- No inbound packets from client in Packetbeat logs  
+
+### **FTP server symptoms**
+- No connection attempts recorded (`/var/log/auth.log` or vsftpd logs)  
+
+---
+
+# 3. Root Cause Categories
+
+This environment has five major categories of FTP failure. The table below maps symptoms to causes.
+
+| Category | Typical Symptoms | Notes |
+|----------|------------------|-------|
+| **1. NAT not functioning** | No outbound traffic, ping fails | Caused by UFW overwriting NAT rules |
+| **2. Incorrect route-table association** | Client → wrong firewall | Happens when failover scripts partially succeed |
+| **3. UFW forwarding filtering** | Packets reach FW but not FTP | FW2 most commonly affected |
+| **4. Missing MASQUERADE rules** | FTP server sees RFC1918 addresses | FTP breaks without proper address translation |
+| **5. FTP passive-mode port range blocked** | Control channel works but data fails | Passive mode requires port range allowing |
+
+For this lab, NAT (1) and forwarding filtering (3) are the most common.
+
+---
+
+# 4. Step-by-Step Troubleshooting Workflow
+
+This is the procedure SOC L2 analysts should follow.
+
+---
+
+## Step 1 — Verify which firewall is currently active
+
+From your laptop:
+
+aws ec2 describe-route-tables
+--route-table-ids rtb-021370d53c9c4cb5d
+--query "RouteTables[].Routes"
+
+rust
+Copy code
+
+Expected for FW1 active:
+DestinationCidrBlock: 172.31.100.0/24 → InstanceId: FW1
+DestinationCidrBlock: 172.31.102.0/24 → InstanceId: FW1
+
+rust
+Copy code
+
+Expected for FW2 active:
+DestinationCidrBlock: 172.31.100.0/24 → InstanceId: FW2
+DestinationCidrBlock: 172.31.102.0/24 → InstanceId: FW2
+
+yaml
+Copy code
+
+If the route table shows mixed values → partial failover.  
+Run revert script or failover script again cleanly.
+
+---
+
+## Step 2 — From the firewall, verify NAT
+
+On the active firewall:
+
+sudo iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+
+Check:
+
+- Does MASQUERADE exist?
+- Is packet counter incrementing when client attempts FTP?
+
+If counter stays at 0 → NAT misconfigured or UFW overwriting rules.
+
+---
+
+## Step 3 — Validate packet forwarding
+
+sudo iptables -L FORWARD -n -v
+
+sql
+Copy code
+
+Should show ACCEPT for:
+
+172.31.100.0/24 → 172.31.102.0/24
+172.31.102.0/24 → 172.31.100.0/24
+
+yaml
+Copy code
+
+If DROP appears, UFW is blocking forwarding.
+
+---
+
+## Step 4 — Test reachability from firewall
+
+### Ping FTP server from firewall
+ping -c 3 172.31.102.109
+
+graphql
+Copy code
+
+### Test FTP control port
+nc -vz 172.31.102.109 21
+
+graphql
+Copy code
+
+### If passive mode is used, test a passive port (example: 50000)
+nc -vz 172.31.102.109 50000
+
+yaml
+Copy code
+
+---
+
+## Step 5 — Test from the client through firewall
+
+On client EC2:
+
+curl -v ftp://ftpuser:password@172.31.102.109/file1GB.bin
+
+yaml
+Copy code
+
+Observe:
+- Immediate failure = routing  
+- Connect then timeouts = NAT or passive ports  
+
+---
+
+## Step 6 — Analyze Elastic Evidence
+
+Field hints:
+
+| Data Source | Field to Check | Meaning |
+|-------------|----------------|---------|
+| Packet Capture | `network.forwarded_ip` | Is FW seeing client traffic? |
+| Elastic Defend | `process.args : "ip route replace"` | Failover event occurred |
+| Auditd | `event.action: routing_table_modified` | Confirms script activity |
+| iptables logs | `iptables.chain : "FORWARD"` | Drops indicate block |
+| Metrics | `system.network.out.bytes` | Indicates NAT functionality |
+
+---
+
+# 5. Common Fixes
+
+## Fix A — Disable UFW (Recommended for lab)
+sudo ufw disable
+sudo systemctl disable ufw
+
+yaml
+Copy code
+
+This fixes:
+- NAT issues
+- Forwarding issues
+- Failover reliability problems
+
+---
+
+## Fix B — Restore MASQUERADE
+sudo iptables -t nat -A POSTROUTING -s 172.31.0.0/16 -o ens5 -j MASQUERADE
+
+yaml
+Copy code
+
+---
+
+## Fix C — Add passive-mode FTP port range in SG  
+If using passive mode (recommended for large transfers):
+
+Add in AWS SG:
+
+TCP 50000–51000 from 172.31.100.0/24
+
+yaml
+Copy code
+
+---
+
+## Fix D — Reapply route table associations
+If failover stuck in partial mode:
+
+aws ec2 replace-route ...
+aws ec2 associate-route-table ...
+
+yaml
+Copy code
+
+---
+
+# 6. Validation Steps (Must Complete Before Closing a Case)
+
+1. From FW: NAT counters increment  
+2. From client: FTP transfer completes  
+3. From FTP server: Data session logs appear  
+4. From Elastic: No routing anomalies  
+5. Failover scripts still function  
+
+---
+
+# 7. SOC Escalation Thresholds
+
+Escalate to network engineering if:
+
+- NAT counter remains zero  
+- FTP remains unreachable after UFW disabled  
+- Route table entries do not update  
+- FW2 fails consistently but FW1 works  
+- Elastic agent cannot connect from firewall  
+
+---
+
+# 8. Quick Reference Command Sheet
+
+### Firewall:
+sudo iptables -t nat -L -n -v
+sudo iptables -L FORWARD -n -v
+sudo iptables-save
+
+shell
+Copy code
+
+### Client:
+curl -v ftp://user:pass@172.31.102.109/testfile
+
+shell
+Copy code
+
+### FTP server:
+sudo journalctl -u vsftpd
+
+shell
+Copy code
+
+### AWS:
+aws ec2 describe-route-tables
+
+yaml
+Copy code
+
+---
+
+# 9. Summary
+
+FTP connectivity failures in this architecture usually stem from:
+
+- UFW blocking forwarding  
+- NAT overwritten by UFW  
+- Incorrect failover routing  
+- Missing passive port allowances  
+
+Following this KB systematically resolves >95% of all FTP connectivity incidents in this lab.
+
+---
+

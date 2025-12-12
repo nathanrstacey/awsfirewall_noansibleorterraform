@@ -1,0 +1,256 @@
+# KB-0007 — Troubleshooting AWS Route Table Drift  
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Summary
+
+AWS Route Table Drift occurs when the active routing path for inter-subnet or egress traffic unexpectedly changes.  
+In a dual-firewall architecture, this can:
+
+- mute or invalidate firewall policy
+- break NAT return paths
+- cause traffic asymmetry
+- break FTP control/data channel behavior
+- lead to “one-way connectivity”
+- cause unexpected failover to FW2 or fallback to FW1
+
+This KB describes how to identify, confirm, and remediate route table drift in a federal-grade environment.
+
+---
+
+# 1. What Route Table Drift Looks Like
+
+AWS Route Table Drift refers to any of the following conditions:
+
+| Drift Condition | Description |
+|-----------------|-------------|
+| **Next hop points to wrong firewall** | A route meant for FW1 points to FW2 or vice-versa. |
+| **Missing default route** | `0.0.0.0/0` unexpectedly removed or altered. |
+| **Route replaced by automation** | Ansible/Terraform/AWS Systems Manager applied config. |
+| **Misaligned subnet associations** | Subnets attached to the wrong route table. |
+| **Stale route entries** | Manual edits not tracked by change mgmt. |
+| **Failover script partially executed** | Only one subnet updated. |
+| **Rollback not fully executed** | FW1 referenced for one subnet but not the other. |
+
+---
+
+# 2. Common Symptoms of Route Table Drift
+
+### Connectivity Symptoms
+- FTP works internally but not externally  
+- Client cannot reach FTP server  
+- ICMP works one direction only  
+- NAT table shows **many packets in PREROUTING but zero in POSTROUTING**  
+- Traffic appears to hang during handshake (TCP SYN only)
+
+### Elastic Observables
+- `event.action: "routing_table_modified"` appearing outside maintenance windows  
+- Packetbeat showing:
+  - asymmetric routes  
+  - unbalanced flows  
+  - large quantities of retransmits  
+- VPC Flow Logs show:
+  - rejected traffic due to mismatch next hop  
+  - sudden drop in outbound connections from expected firewall  
+
+---
+
+# 3. How to Check for Drift (AWS Native Commands)
+
+## Step 1: List Subnet-to-Route-Table Associations
+
+aws ec2 describe-route-tables
+--filters "Name=association.subnet-id,Values=subnet-XXXX"
+--query "RouteTables[].RouteTableId"
+
+yaml
+Copy code
+
+Expected:
+- CLIENT subnet → fw-route-table  
+- FTP subnet → fw-route-table  
+- Firewall subnet → public-route-table (for egress)
+
+---
+
+## Step 2: Inspect Routes for Wrong Next Hop
+
+aws ec2 describe-route-tables
+--route-table-id rtb-XXXXXXXX
+--query "RouteTables[].Routes"
+
+yaml
+Copy code
+
+Look specifically for:
+- `172.31.100.0/24 → eni-FW1` (or FW2 depending on desired state)
+- `172.31.102.0/24 → eni-FW1`
+
+Unexpected entries indicate drift.
+
+---
+
+## Step 3: Check for Hidden Drift via CloudTrail (Highly Recommended in Federal Environments)
+
+eventName=ReplaceRoute OR CreateRoute OR DeleteRoute
+
+yaml
+Copy code
+
+Look for:
+- unexpected principals  
+- unexpected source IP  
+- automation tools modifying routes  
+
+---
+
+# 4. Remediation Steps
+
+## Fix 1 — Re-Associate the Correct Route Table
+
+aws ec2 associate-route-table
+--subnet-id <CLIENT_SUBNET>
+--route-table-id <CORRECT_RT_ID>
+
+yaml
+Copy code
+
+---
+
+## Fix 2 — Re-Create or Replace Drifted Routes
+
+### Replace a Next Hop:
+aws ec2 replace-route
+--route-table-id <RT_ID>
+--destination-cidr-block "172.31.100.0/24"
+--network-interface-id <FW1_ENI or FW2_ENI>
+
+shell
+Copy code
+
+### Re-Add Default Route:
+aws ec2 create-route
+--route-table-id <RT_ID>
+--destination-cidr-block "0.0.0.0/0"
+--gateway-id <IGW_ID>
+
+yaml
+Copy code
+
+---
+
+## Fix 3 — Validate NAT Returns on Firewalls
+
+After correcting drift:
+
+### On FW1 or FW2:
+iptables -t nat -L POSTROUTING -n -v
+
+yaml
+Copy code
+
+Expected: counters increment within 3 seconds.
+
+If NAT counters remain at zero:
+- route is still incorrect  
+- firewall not receiving traffic  
+- firewall unable to return traffic  
+
+---
+
+# 5. Preventing Route Table Drift
+
+### Recommendation 1 — Enable Route Table Drift Detection Dashboard (Elastic)
+Create watchdog queries to detect:
+event.dataset:cloudtrail AND
+event.action:(ReplaceRoute OR CreateRoute OR DeleteRoute)
+
+yaml
+Copy code
+
+Alert on:
+- changes outside maintenance windows  
+- unauthorized principals  
+- unexpected ENI targets  
+
+---
+
+### Recommendation 2 — Lock Down IAM Permissions
+Only allow route modifications from:
+- maintenance role  
+- automation role  
+- SOC-controlled tooling  
+
+Disallow:
+- direct console edits  
+- developer or engineering ad-hoc changes  
+
+---
+
+### Recommendation 3 — Use Route Table Tags for Validation
+Tag route tables with:
+purpose = fw-routing
+owner = network-team
+
+yaml
+Copy code
+
+Elastic can monitor for tag drift.
+
+---
+
+# 6. Decision Tree for Route Table Drift (Rapid Triage)
+
+mathematica
+Copy code
+             ▼ FTP Failure?
+             Yes
+             ▼
+ Check NAT counters on active FW
+    ▼                 ▼
+  0 pkts?          pkts rising?
+    ▼                 ▼
+Routing drift NAT OK → Check UFW
+▼
+Validate AWS routes
+▼
+Correct next hop
+▼
+Confirm traffic flows
+
+yaml
+Copy code
+
+---
+
+# 7. When to Escalate
+
+Escalate to **Network Engineering** when:
+- repeated drift occurs within 24 hours  
+- CloudTrail source cannot be identified  
+- failover scripts only partially apply changes  
+- multiple subnets show conflicting routing  
+
+Escalate to **Security Engineering** when:
+- drift appears malicious  
+- drift coincides with unauthorized logins  
+- drift resulted in unintended exfiltration paths  
+
+---
+
+# 8. Summary
+
+AWS Route Table Drift is one of the most impactful failures in a firewall-based architecture because:
+
+- it bypasses or nullifies firewall policy  
+- causes NAT failures  
+- breaks application flows (like FTP)  
+- can be caused by both misconfiguration and malicious activity  
+- is detectable via Elastic’s combination of CloudTrail, Defend, and network telemetry  
+
+This KB provides a complete framework for identifying, troubleshooting, and preventing routing drift in production or test environments.
+
+---
+

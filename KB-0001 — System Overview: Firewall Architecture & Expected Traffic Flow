@@ -1,0 +1,62 @@
+# Firewall Failover & FTP Connectivity Knowledge Base  
+## KB-0001 through KB-0006  
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+# KB-0001 — System Overview: Firewall Architecture & Expected Traffic Flow
+
+## Summary
+This system implements a dual-firewall architecture in AWS to simulate failover scenarios, routing changes, FTP service disruption, and Elastic Security monitoring.
+
+The design is intended to emulate a federal agency's high-availability perimeter function—complete with change logging, NAT visibility, and anomaly detection.
+
+---
+
+## Components
+- **FW1 (Primary Firewall)**
+- **FW2 (Secondary / Backup Firewall)**
+- **Client Server**
+- **FTP Server**
+- **AWS VPC CIDR:** `172.31.0.0/16`
+- **Elastic Stack:** Cloud or on-prem
+
+---
+
+## Expected Traffic Flow
+
+### Normal Operation
+Client → FW1 → FTP Server
+
+shell
+Copy code
+
+### Failover or Forced Routing Change
+Client → FW2 → FTP Server
+
+yaml
+Copy code
+
+---
+
+## Key Functional Elements
+
+| Layer | Purpose |
+|-------|---------|
+| **Routing** | AWS route tables choose the active firewall. |
+| **NAT** | Firewalls perform outbound IP masquerading via `ens5`. |
+| **Firewalling** | UFW controls inbound + forwarded flows (inter-subnet). |
+| **Elastic Agent** | Provides telemetry, packet capture, iptables logs, and auditd events. |
+
+---
+
+## Expected Telemetry in Normal Operation
+- Packetbeat logs show FTP request/response sequences.  
+- NAT counters on FW1 steadily increase.  
+- No unexpected routing modifications from `ip route` or AWS API activity.  
+- Latency stable, no TCP resets.  
+
+---
+
+---

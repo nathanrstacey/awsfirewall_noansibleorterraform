@@ -1,0 +1,357 @@
+# KB-0011 — Validating Firewall Failover Using Elastic Observability
+### Version 1.0  
+### Author: Elastic SOC Engineering (Simulated Federal Agency KB)
+
+---
+
+## Summary
+
+This knowledge base article explains how to verify—using Elastic Observability only—that the primary firewall (FW1) or secondary firewall (FW2) is actively routing client–FTP traffic.
+
+This validation workflow is used by SOC analysts to determine:
+
+1. Which firewall is currently the active forwarding device  
+2. Whether NAT and packet forwarding are functioning  
+3. Whether the recent failover event was successful  
+4. Whether client → FTP traffic is flowing through the correct firewall  
+5. Whether the network path is degraded or misconfigured
+
+This KB assumes the following data sources are ingested into Elastic:
+
+- **Elastic Defend (process events)**
+- **Packetbeat / Network Packet Capture**
+- **Auditd (routing table changes)**
+- **Linux metrics (network throughput, interface utilization)**
+- **Filebeat iptables integration (firewall rule logs)**
+
+---
+
+# 1. Key ECS Fields Used for Validation
+
+| Data Type | Field | Description |
+|-----------|-------|-------------|
+| Process events | `process.args` | Detects `ip route replace` and routing changes |
+| Packet capture | `network.forwarded_ip` | Shows forwarded traffic through FW |
+| Packet capture | `destination.ip`, `source.ip` | Identifies client ↔ FTP flows |
+| Auditd | `event.action: "routing_table_modified"` | Confirms script execution |
+| Metrics | `system.network.out.bytes` per firewall | Shows whether traffic is actually flowing |
+| iptables logs | `iptables.chain` / `iptables.target` | NAT/forwarding success or drop |
+
+---
+
+# 2. What “Successful Failover” Looks Like in Elastic
+
+A successful FW1 → FW2 failover generates the following signals (all visible in Discover, Dashboard, or Timeline):
+
+### **2.1 Process Execution Events**
+process.name: "ip" AND process.args: "route" AND process.args: "replace"
+
+yaml
+Copy code
+
+This indicates a route-table change initiated by the failover script.
+
+---
+
+### **2.2 Auditd Routing Modification Event**
+event.action: "routing_table_modified"
+
+yaml
+Copy code
+
+Appears within ~1–2 seconds of the script running.
+
+---
+
+### **2.3 NAT & Forwarding Logs from Firewall**
+Examples:
+
+iptables.chain: "POSTROUTING" AND iptables.target: "MASQUERADE"
+iptables.chain: "FORWARD"
+
+yaml
+Copy code
+
+- Packet counters should increase after the failover  
+- Drops should not spike immediately following the change  
+
+---
+
+### **2.4 Network Packet Observations**
+You should see:
+
+source.ip: <Client IP>
+destination.ip: <FTP Server IP>
+network.forwarded_ip: <Firewall Private IP>
+
+yaml
+Copy code
+
+Firewall IP tells you *which firewall forwarded the packet*.
+
+---
+
+### **2.5 Metrics Spike on FW2 Network Interface (ens5)**
+
+Sample visualization fields:
+
+- `system.network.out.bytes`
+- `system.network.in.bytes`
+
+If FW2 is active, its interface throughput rises immediately when client pulls the 1 GB test file.
+
+---
+
+# 3. What “Unsuccessful Failover” Looks Like
+
+### Indicators:
+- No process events for route change  
+- No NAT/forwarding counters increasing  
+- Packetbeat shows flows stopping at firewall (no forwarded IP)  
+- Increased drops in FORWARD chain  
+- Client → FTP traffic disappears from network logs  
+- FTP unreachable alert fires  
+- system.network metrics remain low on FW2  
+
+### Common Causes:
+- UFW blocking forwarding (FW2 only)  
+- Missing MASQUERADE rules  
+- Partial AWS route-table reassignment  
+- Failover script executed but route table unchanged  
+
+---
+
+# 4. Step-by-Step Validation Workflow
+
+SOC analysts should follow this exact validation sequence.
+
+---
+
+## Step 1 — Confirm Routing Change Occurred
+
+**Saved Search Query:**
+process.name: "ip" AND process.args: "route" AND process.args: "replace"
+
+makefile
+Copy code
+
+Next:
+event.action: "routing_table_modified"
+
+yaml
+Copy code
+
+**Expected:**  
+Both appear within moments of script execution.
+
+---
+
+## Step 2 — Verify Which Firewall Is Forwarding Packets
+
+### Look in packet capture:
+
+network.forwarded_ip: <FW1_PRIVATE_IP>
+
+csharp
+Copy code
+→ FW1 is active
+
+network.forwarded_ip: <FW2_PRIVATE_IP>
+
+yaml
+Copy code
+→ FW2 is active
+
+If neither firewall appears → routing failure.
+
+---
+
+## Step 3 — Check for Active Client → FTP Traffic in Elastic
+
+### Search:
+(source.ip: <CLIENT_IP> AND destination.ip: <FTP_IP>) OR
+(source.ip: <FTP_IP> AND destination.ip: <CLIENT_IP>)
+
+yaml
+Copy code
+
+**Expected:**  
+Traffic flows continue uninterrupted after failover.
+
+If the traffic disappears → forwarding is broken.
+
+---
+
+## Step 4 — Validate NAT Functioning
+
+Search:
+iptables.chain: "POSTROUTING" AND iptables.target: "MASQUERADE"
+
+yaml
+Copy code
+
+Packet count must increment **after** failover.
+
+### If not incrementing:
+- NAT misconfiguration  
+- UFW interference  
+- Incorrect interface name  
+- Traffic not reaching firewall  
+
+---
+
+## Step 5 — Validate Firewall Network Throughput
+
+Use Lens or Metrics:
+
+- FW1 `system.network.out.bytes`
+- FW2 `system.network.out.bytes`
+
+### Expected behavior:
+After failover:
+
+- FW2’s outbound bytes spike during the 1GB FTP transfer
+- FW1 drops to baseline levels
+
+If both are low → failover failed.
+
+---
+
+# 5. Dashboards for Validation
+
+Recommended Elastic dashboards for this environment:
+
+### **Dashboard 1 — Firewall NAT Health**
+- NAT POSTROUTING packet counter  
+- FORWARD allow vs drop  
+- system.network.* metrics  
+
+### **Dashboard 2 — Client ↔ FTP Connectivity**
+- Flows over time  
+- RTT and latency metrics  
+- Failed connection attempts  
+
+### **Dashboard 3 — Routing Change Activity**
+- ip route replace events  
+- Routing modification audit events  
+- Failover script process executions  
+
+---
+
+# 6. Common Troubleshooting Scenarios
+
+---
+
+## Scenario A — Failover executed but traffic still flows through FW1
+
+Check:
+event.action: routing_table_modified
+
+yaml
+Copy code
+If missing → script failed.
+
+Check AWS routing via CLI:
+- Route table may not have applied change  
+- Association may still reference FW1’s ENI  
+
+---
+
+## Scenario B — Traffic reaches firewall but not forwarded
+
+Look for:
+iptables.chain: "FORWARD" AND action: "DROP"
+
+yaml
+Copy code
+
+Cause: UFW blocking forwarding  
+Fix: Disable UFW permanently on FW2
+
+---
+
+## Scenario C — NAT functioning on FW1 but not FW2
+
+Check:
+iptables.chain: "POSTROUTING" AND iptables.target: "MASQUERADE"
+
+yaml
+Copy code
+
+If counter stays at zero → add MASQUERADE manually.
+
+---
+
+## Scenario D — Client’s FTP monitoring rule fires
+
+Look for:
+
+### Is client contacting FTP?
+destination.ip: <FTP_IP>
+
+shell
+Copy code
+
+### Is firewall forwarding?
+network.forwarded_ip: <FW_PRIVATE_IP>
+
+yaml
+Copy code
+
+### Is packet loss increasing?
+Check packetbeat ICMP stats.
+
+---
+
+# 7. Validation Checklist (SOC Close Criteria)
+
+Before closing any failover-related case, verify:
+
+### Firewall Evidence
+- NAT counter incrementing  
+- Packets forwarded through correct firewall  
+- No spikes in drops  
+
+### Client → FTP Connectivity
+- File successfully transferred  
+- No gaps in flow logs  
+- Latency within normal range  
+
+### Routing Data
+- Route table reflects expected forwarding path  
+- Elastic logs confirm routing modification  
+
+### Observability Health
+- Elastic Agent healthy on firewalls  
+- Packetbeat/Defend/Auditd producing data  
+
+If any check fails → reopen incident.
+
+---
+
+# 8. When to Escalate
+
+Escalate to network engineering if:
+
+- Routing table appears correct but firewall never forwards packets  
+- NAT counters remain static over multiple test cycles  
+- Failover event causes extended client outages  
+- Elastic Agent on firewall cannot maintain persistent connection  
+- Packet capture contains unidirectional flows only  
+
+---
+
+# 9. Summary
+
+Elastic Observability provides full validation that:
+
+- Failover occurred  
+- Routing table modifications executed  
+- Traffic is flowing through the correct firewall  
+- NAT and forwarding are functioning  
+- FTP service remains reachable from the client  
+
+Using the structured approach in this KB ensures fast and accurate failover validation with minimal manual intervention.
+
+---
+

@@ -1,0 +1,38 @@
+# KB-0003 — Firewall Failover Mechanism
+
+## Summary
+Failover uses AWS route table manipulation to adjust the next hop for inter-subnet traffic. No HA protocol (e.g., CARP, VRRP) is used—failover is manual and script-driven.
+
+---
+
+## How Failover Works
+1. A script executes:  
+aws ec2 replace-route --route-table-id <RT> --destination-cidr-block X --network-interface-id FW2_ENI
+
+yaml
+Copy code
+2. Subnets previously routed to FW1 now route to FW2.
+3. FW2 must have NAT enabled to allow internet return traffic.
+4. FW2 begins acting as the active packet forwarder.
+
+---
+
+## Expected Observables in Elastic
+
+| Source | Indicator |
+|--------|----------|
+| **VPC Flow Logs** | Reversed routing path (now via FW2). |
+| **Elastic Defend** | `ip route replace` commands. |
+| **Auditd** | Routing table modification events. |
+| **iptables logs** | Increased NAT translations on FW2. |
+| **Network Packet Capture** | FTP flows now show FW2 as middle hop. |
+
+---
+
+## Failover Timing
+- Propagation: typically < 3 seconds  
+- Application disruption: FTP sessions may drop; retries resume through FW2  
+
+---
+
+---
